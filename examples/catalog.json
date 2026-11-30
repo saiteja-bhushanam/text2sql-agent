@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "objects": [
+    {
+      "name": "Account",
+      "label": "Account",
+      "description": "Companies we sell to or partner with. Industry and AnnualRevenue describe the company.",
+      "keywords": ["customer", "client", "company", "organization"],
+      "fields": ["Account Name", "Industry", "Annual Revenue", "Billing City", "Owner"]
+    },
+    {
+      "name": "Contact",
+      "label": "Contact",
+      "description": "People who work at an Account. Linked to Account through AccountId.",
+      "keywords": ["person", "people", "email", "phone"],
+      "fields": ["First Name", "Last Name", "Email", "Phone", "Title", "Account Name"]
+    },
+    {
+      "name": "Opportunity",
+      "label": "Opportunity",
+      "description": "Sales deals. StageName is the pipeline stage, IsWon/IsClosed say how it ended, Amount is the deal value.",
+      "keywords": ["deal", "pipeline", "revenue", "forecast", "won", "lost", "bookings"],
+      "fields": ["Name", "Stage", "Amount", "Close Date", "Probability", "Account Name"]
+    },
+    {
+      "name": "Lead",
+      "label": "Lead",
+      "description": "Unqualified prospects that have not yet been converted into Account, Contact and Opportunity.",
+      "keywords": ["prospect", "inbound", "marketing", "conversion"],
+      "fields": ["Name", "Company", "Status", "Lead Source", "Email"]
+    },
+    {
+      "name": "Case",
+      "label": "Case",
+      "description": "Customer support tickets raised against an Account or Contact.",
+      "keywords": ["ticket", "support", "complaint", "issue", "escalation"],
+      "fields": ["Case Number", "Subject", "Status", "Priority", "Origin", "Account Name"]
+    },
+    {
+      "name": "User",
+      "label": "User",
+      "description": "Salesforce users: sales reps and support agents. Owner of most records through OwnerId.",
+      "keywords": ["rep", "owner", "employee", "salesperson", "agent"],
+      "fields": ["Full Name", "Email", "Title", "Department", "Is Active"]
+    }
+  ]
+}
