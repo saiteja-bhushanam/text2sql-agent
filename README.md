@@ -8,6 +8,9 @@ Ask Salesforce questions in plain English. Two LangGraph agents, tightly coupled
 2. **SQL agent** writes the query, checks it with **sqlglot** (SELECT-only), runs it, and when something fails it
    decides what to do **based on the type of error**.
 
+It also ships with **Amazon Bedrock Guardrails** (content filters, prompt-injection detection, PII/PHI masking) on every Claude call, and deploys to
+**Amazon Bedrock AgentCore Runtime** as code (see [Guardrails](#guardrails-amazon-bedrock-guardrails) and [Deploy on AWS](#deploy-on-aws-bedrock-agentcore-runtime)).
+
 > **Salesforce speaks SOQL, not SQL.** There is no `SELECT *` and no `JOIN`; you walk relationships
 > (`Contact: Account.Name`) and use child subqueries. The agent generates SOQL, and sqlglot parses it
 > through a small SOQL dialect.
@@ -52,11 +55,83 @@ The LLM call itself uses `ChatAnthropic(max_retries=5)`, which backs off on 429/
 
 Also give the integration user **read-only permissions** in Salesforce. That is the real security boundary.
 
+## Guardrails (Amazon Bedrock Guardrails)
+
+Every Claude call runs through a Bedrock guardrail using Converse `guardrailConfig`. The user's question is sent in a
+`guardContent` block, which is how Converse knows what is untrusted input.
+
+| Protection | Input | Output | Notes |
+|---|---|---|---|
+| Content filters: hate, insults, sexual, violence, misconduct | HIGH | HIGH | |
+| **Prompt-injection / jailbreak** (`PROMPT_ATTACK`) | HIGH | n/a | input only; only inspects the tagged question |
+| **PII masking** (names, addresses, email, phone, SSN, cards, bank, IP, passwords, keys, ...) | mask | mask | `ANONYMIZE` -> `{NAME}`, or `BLOCK`; set with `--pii-action` |
+| **PHI masking** | mask | mask | see below |
+
+When a guardrail intervenes the run stops: nothing is described, queried or executed, and `AgentResult.blocked` is `True`.
+
+**PHI.** Bedrock Guardrails has no dedicated PHI category. PHI is covered by the HIPAA-relevant identifier types (names, addresses, contact
+details, SSN, health-plan/health-service numbers, account, licence and vehicle ids) plus custom regexes for MRN, NPI, DEA numbers, health-plan
+member ids and Medicare MBIs. Dates (a HIPAA identifier) cannot be detected, and the regexes are heuristics. For clinical text consider
+Amazon Comprehend Medical in addition.
+
+**Masking has a cost for text-to-SOQL.** A masked question can no longer filter on the masked value ("deals for john@x.com" reaches Claude as
+"deals for {EMAIL}"). Trim the entity list in `deploy/agentcore.yaml` if you need name or email lookups.
+
+### What the guardrails do not cover
+
+* **Salesforce result rows are not masked.** In Converse mode the guardrail sees only text that goes to or comes from the model. Rows are fetched
+  after the model is done and never pass through it, so PHI stored in Salesforce is returned as is. Masking rows would need the standalone
+  `ApplyGuardrail` API on the result, which this project does not do yet. Treat Salesforce permissions as the control for row-level data.
+* The retrieval step embeds the raw question (with Titan, inside AWS) before the first guarded Claude call.
+* Tool results and tool arguments are not evaluated by Converse guardrails (not used here: the model has no tools).
+
+### PII logging compliance gap (HIPAA / GDPR)
+
+Guardrail masking changes the **API response only**. The original, unmasked text can still be written to CloudWatch Logs: AgentCore Runtime logs
+request and response payloads automatically, and Bedrock model-invocation logging (if you enabled it) records prompts. Therefore:
+
+* encrypt the runtime's log group with a KMS key (`aws logs associate-kms-key --log-group-name /aws/bedrock-agentcore/runtimes/<runtime-id>-DEFAULT ...`), set a retention period, and restrict access with IAM;
+* encrypt the guardrail with a customer-managed key (`--kms-key-arn`), and use Macie on any logs exported to S3;
+* consider turning model-invocation logging off for this workload.
+
+The stack also pins a **numbered** guardrail version (never `DRAFT`), keeps `trace` disabled (trace echoes the offending text), and, with
+`EnforceGuardrailInIam=true` (default), only lets the runtime role call Claude when that exact guardrail version is attached.
+
+## Deploy on AWS: Bedrock AgentCore Runtime
+
+Direct code deployment (a zip on S3, no Docker): `main.py` is the entrypoint, `deploy/agentcore.yaml` creates the guardrail, its pinned version, the
+least-privilege execution role and the runtime, and `deploy/deploy.py` builds and ships it. On AgentCore everything is Bedrock and IAM-authenticated
+(`TEXT2SQL_LLM_PROVIDER=bedrock`, `TEXT2SQL_EMBEDDINGS_PROVIDER=bedrock`): Claude Opus 5.5 through the `us.` inference profile, Titan Text Embeddings V2,
+no OpenAI or Anthropic keys. Locally the defaults are unchanged.
+
+```bash
+# 0. Bedrock model access for Claude Opus 5.5 and Titan Text Embeddings V2 in your region; an S3 bucket; `uv` installed.
+
+# 1. Salesforce credentials in Secrets Manager (from a file, so they stay out of shell history)
+aws secretsmanager create-secret --name text2sql/salesforce --secret-string file://sf-secret.json
+#    sf-secret.json: {"SF_LOGIN_URL": "https://yourdomain.my.salesforce.com", "SF_CLIENT_ID": "...", "SF_CLIENT_SECRET": "..."}
+
+# 2. build the ARM64 zip, upload it, deploy the stack
+pip install -e ".[agentcore]"
+python deploy/deploy.py --region us-east-1 --bucket my-code-bucket \
+    --secret-arn arn:aws:secretsmanager:us-east-1:123456789012:secret:text2sql/salesforce-AbCdEf \
+    --catalog catalog.json            # add --kms-key-arn ... for HIPAA/GDPR; --build-only to just build the zip
+
+# 3. call it (IAM / SigV4)
+python deploy/invoke.py --arn <RuntimeArn from the stack outputs> "How many open opportunities per stage?"
+```
+
+* **Network.** `PUBLIC` (default) reaches Salesforce directly and is meant for development. For production use `--network-mode VPC --subnets ... --security-groups ...`
+  with an egress path (NAT) to Salesforce.
+* **Auth.** The runtime uses the default IAM authorizer; grant `bedrock-agentcore:InvokeAgentRuntime` only to the identities that should call it.
+* **Editing the guardrail.** Change a filter in the template, then pass a new `--guardrail-version-description` so CloudFormation publishes a new numbered version.
+* **Try it locally as AgentCore would:** `python main.py`, then `curl -X POST localhost:8080/invocations -H 'Content-Type: application/json' -d '{"question": "..."}'`.
+
 ## Setup
 
 ```bash
 pip install -e ".[dev]"
-cp .env.example .env     # fill in ANTHROPIC_API_KEY, OPENAI_API_KEY and the SF_* values, then `set -a; source .env; set +a`
+cp .env.example .env     # local run: fill in ANTHROPIC_API_KEY, OPENAI_API_KEY and the SF_* values, then `set -a; source .env; set +a`
 ```
 
 Salesforce: create an External Client App (or Connected App) with the OAuth **client credentials** flow enabled and a run-as
@@ -103,7 +178,14 @@ Prefer a local, key-free model? `pip install -e ".[local-embeddings]"` and pass 
 ## Layout
 
 ```
+main.py            AgentCore Runtime entrypoint (zip root)
+deploy/
+  agentcore.yaml   CloudFormation: guardrail + version, IAM role, AgentCore runtime
+  deploy.py        build ARM64 zip -> S3 -> stack;   invoke.py  call the runtime
 text2sql/
+  guardrails.py    guardContent tagging, pinned guardrail config, intervention handling
+  providers.py     anthropic|bedrock LLM, openai|bedrock embeddings
+  secrets.py       Salesforce credentials from Secrets Manager
   catalog.py       catalog JSON load/save + build from Salesforce
   retrieval.py     BM25 + cosine hybrid search
   schema_agent.py  agent 1 (LangGraph): retrieve → select → describe
@@ -121,6 +203,10 @@ pytest        # 80 tests, no network, no credentials (fake Salesforce HTTP, scri
 ```
 
 ## Known limits
+
+* **Not yet verified against live services:** nothing has been deployed or called against Bedrock, Guardrails, AgentCore or Salesforce. The template is `cfn-lint` clean
+  and the zip builds (arm64, 67 MB), but the guardrail regex dialect, the `bedrock:GuardrailIdentifier` IAM condition and the Python 3.13 runtime's glibc level (`--platform`
+  defaults to `aarch64-manylinux_2_28`) are confirmed only when you deploy.
 
 * sqlglot has no native SOQL dialect. Unsupported SOQL syntax (`WITH SECURITY_ENFORCED`, `INCLUDES`, `FOR VIEW`, bind variables) fails
   validation by design and the prompt tells Claude to avoid it.

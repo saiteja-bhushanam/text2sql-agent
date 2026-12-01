@@ -29,6 +29,7 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langgraph.graph import END, START, StateGraph
 
 from .errors import QueryError, SalesforceError, SoqlValidationError, TransientError
+from .guardrails import block_reason, intervened, user_message
 from .schema_agent import SchemaAgent
 from .soql_validator import SoqlValidator
 from .state import AgentState
@@ -95,14 +96,13 @@ class SQLAgent:
     def _generate(self, state: AgentState) -> dict:
         new_messages = []
         if not state.get("messages"):
-            new_messages.append(HumanMessage(
-                f"Today's date: {datetime.date.today().isoformat()}\n\n"
-                f"Schema:\n{state['schema_text']}\n\nQuestion: {state['question']}"))
+            context = f"Today's date: {datetime.date.today().isoformat()}\n\nSchema:\n{state['schema_text']}"
+            new_messages.append(user_message(self.llm, context, state["question"]))
         reply: AIMessage = self.llm.invoke([SystemMessage(SYSTEM)] + list(state.get("messages", [])) + new_messages)
         new_messages.append(reply)
 
-        if reply.response_metadata.get("stop_reason") == "refusal":
-            return {"messages": new_messages, "status": "failed", "error": "The model refused this request."}
+        if reason := block_reason(reply):       # guardrail intervened / model refused: nothing is executed
+            return {"messages": new_messages, "status": "failed", "error": reason, "blocked": intervened(reply)}
         text = reply.text.strip()
         if text.upper().startswith("CANNOT_ANSWER"):
             return {"messages": new_messages, "status": "failed", "error": text}

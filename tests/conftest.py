@@ -131,6 +131,7 @@ class ScriptedChat(BaseChatModel):
 
     replies: list = Field(default_factory=list)
     calls: list = Field(default_factory=list)
+    guardrail_config: dict | None = None      # set it to behave like a guarded ChatBedrockConverse
 
     @property
     def _llm_type(self) -> str:
@@ -139,16 +140,37 @@ class ScriptedChat(BaseChatModel):
     def _generate(self, messages, stop=None, run_manager=None, **kwargs):
         self.calls.append(list(messages))
         reply = self.replies.pop(0)
-        text = reply(messages) if callable(reply) else reply
-        return ChatResult(generations=[ChatGeneration(message=AIMessage(content=text))])
+        reply = reply(messages) if callable(reply) else reply
+        message = reply if isinstance(reply, AIMessage) else AIMessage(content=reply)
+        return ChatResult(generations=[ChatGeneration(message=message)])
 
     def sent(self, call: int, index: int = -1) -> str:
-        """Text of one message of one call (default: the last message)."""
-        return self.calls[call][index].content
+        """Text of one message of one call (default: the last message); guardContent text is included."""
+        content = self.calls[call][index].content
+        if isinstance(content, str):
+            return content
+        return "".join(b.get("text") or b.get("guardContent", {}).get("text", {}).get("text", "") for b in content)
+
+    def guarded_text(self, call: int, index: int = -1) -> list[str]:
+        """Only the text that sits inside guardContent blocks (what the guardrail is told to evaluate)."""
+        content = self.calls[call][index].content
+        return [b["guardContent"]["text"]["text"] for b in content if isinstance(b, dict) and "guardContent" in b] \
+            if not isinstance(content, str) else []
 
 
 def FakeLLM(*replies):
     return ScriptedChat(replies=list(replies))
+
+
+GUARDRAIL = {"guardrailIdentifier": "gr-test", "guardrailVersion": "1", "trace": "disabled"}
+
+
+def GuardedLLM(*replies):
+    return ScriptedChat(replies=list(replies), guardrail_config=GUARDRAIL)
+
+
+def intervention(text="Your request was blocked by the content safety policy."):
+    return AIMessage(content=text, response_metadata={"stopReason": "guardrail_intervened"})
 
 
 CONCEPTS = {

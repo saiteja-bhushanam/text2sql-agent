@@ -32,6 +32,7 @@ class AgentState(TypedDict, total=False):
     # --- control ---
     status: str                         # running | retry | ok | failed
     error: str
+    blocked: bool                       # a Bedrock guardrail intervened
 
 
 def default_retry_policy(**overrides) -> RetryPolicy:

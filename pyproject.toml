@@ -22,7 +22,12 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8"]
+agentcore = [                         # what the AgentCore deployment zip adds (Bedrock models + runtime SDK)
+    "langchain-aws>=1.0",
+    "bedrock-agentcore>=1.0",
+    "boto3>=1.40",
+]
+dev = ["pytest>=8", "cfn-lint>=1.0", "langchain-aws>=1.0", "bedrock-agentcore>=1.0", "boto3>=1.40"]
 local-embeddings = ["fastembed>=0.4"]   # key-free alternative: FastEmbedEmbeddings
 
 [project.scripts]
@@ -33,3 +38,4 @@ include = ["text2sql*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]          # lets tests import the AgentCore entrypoint main.py

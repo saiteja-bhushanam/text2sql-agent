@@ -12,7 +12,6 @@ Pass any LangChain `Embeddings` to override, e.g. FastEmbedEmbeddings for a loca
 
 from __future__ import annotations
 
-import os
 import re
 
 import numpy as np
@@ -23,8 +22,8 @@ from langchain_core.embeddings import Embeddings
 from langchain_core.vectorstores import InMemoryVectorStore
 
 from .catalog import Catalog
+from .providers import build_embeddings
 
-DEFAULT_EMBEDDING_MODEL = "text-embedding-3-small"   # override with TEXT2SQL_EMBEDDING_MODEL
 _CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 _STOP = {"the", "a", "an", "of", "to", "in", "on", "for", "and", "or", "is", "are", "was", "were", "by",
          "with", "from", "how", "many", "much", "what", "which", "who", "me", "my", "show", "list", "give",
@@ -32,14 +31,8 @@ _STOP = {"the", "a", "an", "of", "to", "in", "on", "for", "and", "or", "is", "ar
 
 
 def default_embeddings() -> Embeddings:
-    """OpenAI text-embedding-3-small via langchain-openai."""
-    if not os.environ.get("OPENAI_API_KEY"):
-        raise RuntimeError(
-            "OPENAI_API_KEY is not set (needed for text-embedding-3-small). Set it, or pass your own "
-            "`embeddings=` (e.g. langchain_community.embeddings.FastEmbedEmbeddings() for a local model).")
-    from langchain_openai import OpenAIEmbeddings
-    return OpenAIEmbeddings(model=os.environ.get("TEXT2SQL_EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL),
-                            max_retries=5)    # the OpenAI SDK backs off exponentially on 429/5xx
+    """text-embedding-3-small (OpenAI) by default, Titan Text Embeddings V2 with TEXT2SQL_EMBEDDINGS_PROVIDER=bedrock."""
+    return build_embeddings()
 
 
 def tokenize(text: str) -> list[str]:
