@@ -1,0 +1,281 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  text2sql-agent on Amazon Bedrock AgentCore Runtime (direct code deployment) with a Bedrock Guardrail
+  (content filters, prompt-attack detection, PII/PHI masking) applied to every Claude call through Converse.
+
+Metadata:
+  cfn-lint:
+    config:
+      # VpcSubnetIds / VpcSecurityGroupIds default to empty and are only read when NetworkMode=VPC
+      ignore_checks: [W1030]
+
+Parameters:
+  AgentName:
+    Type: String
+    Default: text2sql_agent
+    AllowedPattern: "^[a-zA-Z][a-zA-Z0-9_]{0,47}$"
+    Description: Runtime name (letters, digits, underscores).
+  CodeBucket:
+    Type: String
+    Description: Existing S3 bucket holding the deployment zip (deploy/deploy.py uploads it).
+  CodeKey:
+    Type: String
+    Description: S3 key of the deployment zip (content-addressed by deploy/deploy.py).
+  SalesforceSecretArn:
+    Type: String
+    Description: >-
+      ARN of a Secrets Manager secret (JSON) with SF_LOGIN_URL, SF_CLIENT_ID and SF_CLIENT_SECRET
+      (or SF_REFRESH_TOKEN). Create it yourself; credentials never go through this template.
+  FoundationModelId:
+    Type: String
+    Default: anthropic.claude-opus-5-5
+  BedrockModelId:
+    Type: String
+    Default: us.anthropic.claude-opus-5-5
+    Description: Inference profile used for Converse. `us.` keeps traffic in the US geography; `global.` may route anywhere.
+  EmbeddingModelId:
+    Type: String
+    Default: amazon.titan-embed-text-v2:0
+  PiiAction:
+    Type: String
+    Default: ANONYMIZE
+    AllowedValues: [ANONYMIZE, BLOCK]
+    Description: ANONYMIZE masks detected PII/PHI ({NAME}, {EMAIL}, ...). BLOCK rejects the whole request or response.
+  GuardrailKmsKeyArn:
+    Type: String
+    Default: ""
+    Description: Optional customer-managed KMS key to encrypt the guardrail (recommended for HIPAA/GDPR workloads).
+  GuardrailVersionDescription:
+    Type: String
+    Default: initial
+    Description: Change this value to publish a new immutable guardrail version after editing the guardrail.
+  EnforceGuardrailInIam:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Only allow InvokeModel when this guardrail version is attached (bedrock:GuardrailIdentifier condition).
+  NetworkMode:
+    Type: String
+    Default: PUBLIC
+    AllowedValues: [PUBLIC, VPC]
+    Description: >-
+      PUBLIC reaches Salesforce directly (fine for dev). For production use VPC with a NAT gateway or a
+      Salesforce-reachable egress path, and the two parameters below.
+  VpcSubnetIds:
+    Type: CommaDelimitedList
+    Default: ""
+  VpcSecurityGroupIds:
+    Type: CommaDelimitedList
+    Default: ""
+
+Conditions:
+  HasKms: !Not [!Equals [!Ref GuardrailKmsKeyArn, ""]]
+  EnforceGuardrail: !Equals [!Ref EnforceGuardrailInIam, "true"]
+  UseVpc: !Equals [!Ref NetworkMode, VPC]
+
+Resources:
+  # --------------------------------------------------------------------------- guardrail
+  Guardrail:
+    Type: AWS::Bedrock::Guardrail
+    Properties:
+      Name: !Sub "${AgentName}-guardrail"
+      Description: Content filters, prompt-attack detection and PII/PHI masking for the text-to-SOQL agent.
+      BlockedInputMessaging: "Your request was blocked by the content safety policy."
+      BlockedOutputsMessaging: "The response was blocked by the content safety policy."
+      KmsKeyArn: !If [HasKms, !Ref GuardrailKmsKeyArn, !Ref "AWS::NoValue"]
+      ContentPolicyConfig:
+        FiltersConfig:
+          - {Type: HATE, InputStrength: HIGH, OutputStrength: HIGH}
+          - {Type: INSULTS, InputStrength: HIGH, OutputStrength: HIGH}
+          - {Type: SEXUAL, InputStrength: HIGH, OutputStrength: HIGH}
+          - {Type: VIOLENCE, InputStrength: HIGH, OutputStrength: HIGH}
+          - {Type: MISCONDUCT, InputStrength: HIGH, OutputStrength: HIGH}
+          # Prompt injection / jailbreak detection applies to INPUT only (OutputStrength must be NONE).
+          # With Converse it inspects the guardContent block, which the agent wraps around the user's question.
+          - {Type: PROMPT_ATTACK, InputStrength: HIGH, OutputStrength: NONE}
+      SensitiveInformationPolicyConfig:
+        # Bedrock Guardrails has no dedicated "PHI" category. PHI is covered by the HIPAA-relevant identifier
+        # types below (names, addresses, contact details, SSN, health-plan numbers, account/licence/vehicle ids)
+        # plus the custom regexes underneath. Dates are not detectable as an entity type.
+        PiiEntitiesConfig:
+          - {Type: NAME, Action: !Ref PiiAction}
+          - {Type: ADDRESS, Action: !Ref PiiAction}
+          - {Type: EMAIL, Action: !Ref PiiAction}
+          - {Type: PHONE, Action: !Ref PiiAction}
+          - {Type: US_SOCIAL_SECURITY_NUMBER, Action: !Ref PiiAction}
+          - {Type: US_INDIVIDUAL_TAX_IDENTIFICATION_NUMBER, Action: !Ref PiiAction}
+          - {Type: US_PASSPORT_NUMBER, Action: !Ref PiiAction}
+          - {Type: DRIVER_ID, Action: !Ref PiiAction}
+          - {Type: LICENSE_PLATE, Action: !Ref PiiAction}
+          - {Type: VEHICLE_IDENTIFICATION_NUMBER, Action: !Ref PiiAction}
+          - {Type: IP_ADDRESS, Action: !Ref PiiAction}
+          - {Type: MAC_ADDRESS, Action: !Ref PiiAction}
+          - {Type: CREDIT_DEBIT_CARD_NUMBER, Action: !Ref PiiAction}
+          - {Type: CREDIT_DEBIT_CARD_CVV, Action: !Ref PiiAction}
+          - {Type: CREDIT_DEBIT_CARD_EXPIRY, Action: !Ref PiiAction}
+          - {Type: US_BANK_ACCOUNT_NUMBER, Action: !Ref PiiAction}
+          - {Type: US_BANK_ROUTING_NUMBER, Action: !Ref PiiAction}
+          - {Type: INTERNATIONAL_BANK_ACCOUNT_NUMBER, Action: !Ref PiiAction}
+          - {Type: CA_HEALTH_NUMBER, Action: !Ref PiiAction}
+          - {Type: CA_SOCIAL_INSURANCE_NUMBER, Action: !Ref PiiAction}
+          - {Type: UK_NATIONAL_HEALTH_SERVICE_NUMBER, Action: !Ref PiiAction}
+          - {Type: UK_NATIONAL_INSURANCE_NUMBER, Action: !Ref PiiAction}
+          - {Type: PASSWORD, Action: !Ref PiiAction}
+          - {Type: PIN, Action: !Ref PiiAction}
+          - {Type: AWS_ACCESS_KEY, Action: !Ref PiiAction}
+          - {Type: AWS_SECRET_KEY, Action: !Ref PiiAction}
+        RegexesConfig:
+          - Name: medical-record-number
+            Description: "Medical record number written as MRN 12345678"
+            Pattern: '\b(MRN|mrn|Mrn)[:#\s]*[0-9]{6,10}\b'
+            Action: !Ref PiiAction
+          - Name: national-provider-identifier
+            Description: "NPI written as NPI 1234567890"
+            Pattern: '\b(NPI|npi)[:#\s]*[0-9]{10}\b'
+            Action: !Ref PiiAction
+          - Name: dea-number
+            Description: "DEA registration number (two letters + seven digits)"
+            Pattern: '\b[A-Z]{2}[0-9]{7}\b'
+            Action: !Ref PiiAction
+          - Name: health-plan-member-id
+            Description: "Member / subscriber / beneficiary / policy number labelled as such"
+            Pattern: '\b([Mm]ember|[Ss]ubscriber|[Bb]eneficiary|[Pp]olicy)[ _-]?([Ii][Dd]|[Nn]umber|[Nn]o)[:#\s]*[A-Za-z0-9]{6,16}\b'
+            Action: !Ref PiiAction
+          - Name: medicare-beneficiary-identifier
+            Description: "Medicare Beneficiary Identifier (MBI, 11 characters)"
+            Pattern: '\b[1-9][AC-HJKMNP-RT-Y][AC-HJKMNP-RT-Y0-9][0-9][AC-HJKMNP-RT-Y][AC-HJKMNP-RT-Y0-9][0-9][AC-HJKMNP-RT-Y]{2}[0-9]{2}\b'
+            Action: !Ref PiiAction
+
+  # Numbered, immutable version. The agent pins this; DRAFT is never used at runtime.
+  GuardrailVersion:
+    Type: AWS::Bedrock::GuardrailVersion
+    Properties:
+      GuardrailIdentifier: !GetAtt Guardrail.GuardrailId
+      Description: !Ref GuardrailVersionDescription
+
+  # --------------------------------------------------------------------------- execution role
+  RuntimeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: !Sub "Execution role for the ${AgentName} AgentCore runtime"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AssumeRolePolicy
+            Effect: Allow
+            Principal: {Service: bedrock-agentcore.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: {"aws:SourceAccount": !Ref "AWS::AccountId"}
+              ArnLike: {"aws:SourceArn": !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:*"}
+      Policies:
+        - PolicyName: runtime
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: Logs
+                Effect: Allow
+                Action: [logs:CreateLogGroup, logs:DescribeLogStreams]
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/runtimes/*"
+              - Sid: LogGroups
+                Effect: Allow
+                Action: logs:DescribeLogGroups
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:*"
+              - Sid: LogStreams
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/runtimes/*:log-stream:*"
+              - Sid: Tracing
+                Effect: Allow
+                Action: [xray:PutTraceSegments, xray:PutTelemetryRecords, xray:GetSamplingRules, xray:GetSamplingTargets]
+                Resource: "*"
+              - Sid: Metrics
+                Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: "*"
+                Condition: {StringEquals: {"cloudwatch:namespace": bedrock-agentcore}}
+              - Sid: WorkloadIdentity
+                Effect: Allow
+                Action: [bedrock-agentcore:GetWorkloadAccessToken, bedrock-agentcore:GetWorkloadAccessTokenForJWT]
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default"
+                  - !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default/workload-identity/${AgentName}-*"
+              - Sid: CodePackage
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub "arn:${AWS::Partition}:s3:::${CodeBucket}/${CodeKey}"
+              - Sid: SalesforceSecret
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref SalesforceSecretArn
+              - Sid: ApplyGuardrail
+                Effect: Allow
+                Action: bedrock:ApplyGuardrail
+                Resource: !GetAtt Guardrail.GuardrailArn
+              # Claude: when enforcement is on, InvokeModel is only allowed WITH this exact guardrail version attached.
+              - !If
+                - EnforceGuardrail
+                - Sid: ClaudeOnlyWithGuardrail
+                  Effect: Allow
+                  Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+                  Resource:
+                    - !Sub "arn:${AWS::Partition}:bedrock:*:${AWS::AccountId}:inference-profile/${BedrockModelId}"
+                    - !Sub "arn:${AWS::Partition}:bedrock:*::foundation-model/${FoundationModelId}"
+                  Condition:
+                    StringEquals:
+                      "bedrock:GuardrailIdentifier": !Sub "${Guardrail.GuardrailArn}:${GuardrailVersion.Version}"
+                - Sid: Claude
+                  Effect: Allow
+                  Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+                  Resource:
+                    - !Sub "arn:${AWS::Partition}:bedrock:*:${AWS::AccountId}:inference-profile/${BedrockModelId}"
+                    - !Sub "arn:${AWS::Partition}:bedrock:*::foundation-model/${FoundationModelId}"
+              - Sid: Embeddings
+                Effect: Allow
+                Action: bedrock:InvokeModel
+                Resource: !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${EmbeddingModelId}"
+
+  # --------------------------------------------------------------------------- AgentCore runtime
+  Runtime:
+    Type: AWS::BedrockAgentCore::Runtime
+    Properties:
+      AgentRuntimeName: !Ref AgentName
+      Description: Text-to-SOQL agent with Bedrock Guardrails
+      RoleArn: !GetAtt RuntimeRole.Arn
+      ProtocolConfiguration: HTTP
+      AgentRuntimeArtifact:
+        CodeConfiguration:
+          Runtime: PYTHON_3_13
+          EntryPoint: [main.py]
+          Code:
+            S3:
+              Bucket: !Ref CodeBucket
+              Prefix: !Ref CodeKey
+      NetworkConfiguration:
+        NetworkMode: !Ref NetworkMode
+        NetworkModeConfig: !If
+          - UseVpc
+          - Subnets: !Ref VpcSubnetIds
+            SecurityGroups: !Ref VpcSecurityGroupIds
+          - !Ref "AWS::NoValue"
+      # Non-sensitive configuration only: environment variables are readable via get-agent-runtime.
+      EnvironmentVariables:
+        TEXT2SQL_LLM_PROVIDER: bedrock
+        TEXT2SQL_EMBEDDINGS_PROVIDER: bedrock
+        TEXT2SQL_BEDROCK_MODEL: !Ref BedrockModelId
+        TEXT2SQL_BEDROCK_EMBEDDING_MODEL: !Ref EmbeddingModelId
+        TEXT2SQL_CATALOG: catalog.json
+        BEDROCK_GUARDRAIL_ID: !GetAtt Guardrail.GuardrailId
+        BEDROCK_GUARDRAIL_VERSION: !GetAtt GuardrailVersion.Version
+        SALESFORCE_SECRET_ARN: !Ref SalesforceSecretArn
+        AWS_DEFAULT_REGION: !Ref "AWS::Region"
+
+Outputs:
+  RuntimeArn:
+    Value: !GetAtt Runtime.AgentRuntimeArn
+  RuntimeId:
+    Value: !GetAtt Runtime.AgentRuntimeId
+  GuardrailId:
+    Value: !GetAtt Guardrail.GuardrailId
+  GuardrailVersion:
+    Value: !GetAtt GuardrailVersion.Version

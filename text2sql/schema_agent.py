@@ -15,11 +15,12 @@ import re
 from dataclasses import dataclass, field, replace
 
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.messages import SystemMessage
 from langgraph.graph import END, START, StateGraph
 
 from .catalog import Catalog
 from .errors import SalesforceError
+from .guardrails import block_reason, intervened, user_message
 from .retrieval import HybridObjectSearch
 from .salesforce import SalesforceClient
 from .state import AgentState, default_retry_policy
@@ -132,7 +133,8 @@ class SchemaAgent:
         g.add_node("describe", self._describe, retry_policy=self.retry)   # talks to Salesforce
         g.add_edge(START, "retrieve")
         g.add_edge("retrieve", "select")
-        g.add_edge("select", "describe")
+        g.add_conditional_edges("select", lambda s: END if s.get("status") == "failed" else "describe",
+                                ["describe", END])
         g.add_edge("describe", END)
         return g.compile()
 
@@ -151,8 +153,10 @@ class SchemaAgent:
             if e.keywords:
                 line += f" [keywords: {', '.join(e.keywords)}]"
             lines.append(line)
-        prompt = "Shortlist:\n" + "\n".join(lines) + f"\n\nQuestion: {state['question']}"
-        reply = self.llm.invoke([SystemMessage(SELECT_SYSTEM), HumanMessage(prompt)])
+        context = "Shortlist:\n" + "\n".join(lines)
+        reply = self.llm.invoke([SystemMessage(SELECT_SYSTEM), user_message(self.llm, context, state["question"])])
+        if reason := block_reason(reply):       # guardrail intervened / model refused: stop before any Salesforce call
+            return {"status": "failed", "error": reason, "blocked": intervened(reply)}
         data = _extract_json(reply.text)
 
         selected: dict[str, str] = {}

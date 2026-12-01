@@ -126,7 +126,11 @@ class SalesforceClient:
     @classmethod
     def from_env(cls) -> "SalesforceClient":
         """SF_LOGIN_URL, SF_CLIENT_ID, SF_CLIENT_SECRET, [SF_REFRESH_TOKEN], [SF_API_VERSION]."""
-        env = os.environ
+        return cls.from_mapping(os.environ)
+
+    @classmethod
+    def from_mapping(cls, env) -> "SalesforceClient":
+        """Same keys as from_env, from any mapping (e.g. a Secrets Manager JSON secret)."""
         missing = [k for k in ("SF_LOGIN_URL", "SF_CLIENT_ID") if not env.get(k)]
         if missing or not (env.get("SF_CLIENT_SECRET") or env.get("SF_REFRESH_TOKEN")):
             raise CredentialsError("Set SF_LOGIN_URL, SF_CLIENT_ID and SF_CLIENT_SECRET "

@@ -5,22 +5,19 @@
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from langchain_anthropic import ChatAnthropic
 from langchain_core.language_models import BaseChatModel
 from langgraph.graph import END, START, StateGraph
 
 from .catalog import Catalog
 from .errors import SalesforceError
+from .providers import build_llm
 from .salesforce import SalesforceClient
 from .schema_agent import SchemaAgent
 from .sql_agent import SQLAgent
 from .state import AgentState, default_retry_policy
-
-DEFAULT_MODEL = "claude-opus-5-5"
 
 
 @dataclass
@@ -33,6 +30,7 @@ class AgentResult:
     total_size: int = 0
     truncated: bool = False
     error: str | None = None
+    blocked: bool = False                                     # a Bedrock guardrail stopped the request
     attempts: list[dict] = field(default_factory=list)
     candidates: list[str] = field(default_factory=list)       # what hybrid search shortlisted
     selected: dict[str, str] = field(default_factory=dict)    # what the schema agent picked, and why
@@ -58,8 +56,7 @@ class TextToSQLAgent:
         """
         self.catalog = catalog if isinstance(catalog, Catalog) else Catalog.load(catalog)
         self.sf = sf or SalesforceClient.from_env()
-        self.llm = llm or ChatAnthropic(model=os.environ.get("TEXT2SQL_MODEL", DEFAULT_MODEL),
-                                        max_tokens=16000, max_retries=5)   # SDK backs off on 429/5xx
+        self.llm = llm or build_llm()      # TEXT2SQL_LLM_PROVIDER: anthropic (default) | bedrock (+ guardrail)
         self.retry = retry or default_retry_policy()
         self.schema_agent = SchemaAgent(self.sf, self.llm, self.catalog, embeddings, top_k,
                                         sample_rows=sample_rows, retry=self.retry)
@@ -92,5 +89,6 @@ class TextToSQLAgent:
             question=question, ok=state.get("status") == "ok" and escaped is None,
             soql=state.get("soql"), columns=state.get("columns", []), rows=state.get("rows", []),
             total_size=state.get("total_size", 0), truncated=state.get("truncated", False), error=error,
+            blocked=bool(state.get("blocked")),
             attempts=state.get("attempts", []), candidates=state.get("candidates", []),
             selected=state.get("selected", {}), schema_text=state.get("schema_text", ""))
